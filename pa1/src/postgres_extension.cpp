@@ -212,6 +212,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "Read attached tables from the PostgreSQL heap files directly instead of COPY (requires "
 	                          "frozen data and read access to the data directory)",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption("pg_snapshot",
+	                          "Direct read: token of an exported snapshot (pg_export_snapshot()). Only rows visible to it "
+	                          "are returned. Empty: every tuple in the file is returned",
+	                          LogicalType::VARCHAR, Value(""));
 	config.AddExtensionOption("pg_order_pushdown", "Push ORDER BY and LIMIT clauses to Postgres (default: true)",
 	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("pg_null_byte_replacement",

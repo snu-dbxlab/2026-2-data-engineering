@@ -17,6 +17,16 @@ PostgresDirectReader::PostgresDirectReader(PostgresConnection &con, const vector
 	if (pgh_file_open(&file, info.relpath.c_str(), &err) < 0) {
 		throw IOException("Direct read: %s", err.msg);
 	}
+	if (!info.snapshot.empty()) {
+		auto path = info.datadir + "/pg_snapshots/" + info.snapshot;
+		if (pgh_snapshot_import(&snapshot, path.c_str(), &err) < 0 ||
+		    pgh_xact_open(&xact, info.datadir.c_str(), &err) < 0 ||
+		    pgh_pagelock_open(&pagelock, info.datadir.c_str(), info.relfilenode, &err) < 0) {
+			string msg = err.msg;
+			CloseAll();
+			throw IOException("Direct read: snapshot %s: %s", info.snapshot, msg);
+		}
+	}
 	desc.natts = static_cast<int>(info.atts.size());
 	desc.atts = info.atts.data();
 	row.resize(info.atts.size());
@@ -27,15 +37,28 @@ PostgresDirectReader::PostgresDirectReader(PostgresConnection &con, const vector
 		}
 		auto &why = info.unsupported[col];
 		if (!why.empty()) {
-			pgh_file_close(file);
+			CloseAll();
 			throw NotImplementedException("Direct read: %s", why);
 		}
 	}
 }
 
 PostgresDirectReader::~PostgresDirectReader() {
+	CloseAll();
+}
+
+void PostgresDirectReader::CloseAll() {
 	pgh_scan_close(scan);
-	pgh_file_close(file);
+	if (file) {
+		pgh_file_close(file);
+	}
+	pgh_xact_close(xact);
+	pgh_pagelock_close(pagelock);
+	pgh_snapshot_free(&snapshot);
+	scan = nullptr;
+	file = nullptr;
+	xact = nullptr;
+	pagelock = nullptr;
 }
 
 void PostgresDirectReader::SetTaskRange(idx_t task_min_p, idx_t task_max_p) {
@@ -50,6 +73,10 @@ void PostgresDirectReader::BeginCopy(ClientContext &context, const string &sql) 
 	auto blk_end = static_cast<uint32_t>(MinValue<idx_t>(task_max, info.nblocks));
 	if (pgh_scan_open(&scan, file, &desc, blk_begin, blk_end, &err) < 0) {
 		throw IOException("Direct read: %s", err.msg);
+	}
+	if (xact) {
+		pgh_scan_set_snapshot(scan, &snapshot, xact);
+		pgh_scan_set_pagelock(scan, pagelock);
 	}
 }
 

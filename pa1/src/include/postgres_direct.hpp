@@ -12,6 +12,7 @@
 #include "postgres_result_reader.hpp"
 #include "postgres_utils.hpp"
 #include "pgheap.h"
+#include "pgheap_mvcc.h"
 
 namespace duckdb {
 class PostgresTransaction;
@@ -24,13 +25,17 @@ struct PostgresDirectInfo {
 	uint32_t relfilenode = 0;       // pg_class.relfilenode at bind time (re-checked at every scan start)
 	bool lockable = true;           // false for materialized views (LOCK TABLE is not allowed on them)
 	string relpath;                 // absolute path of the main fork (segment 0)
+	string datadir;                 // data directory of the server
+	string snapshot_setting;        // pg_snapshot at bind time
+	string snapshot;                // token of the snapshot to use, empty = none
 	uint32_t nblocks = 0;           // from stat() of the segment files - pg_class.relpages is stale
 	vector<pgh_att> atts;           // one per column, in attnum order (the table has no dropped columns)
 	vector<string> unsupported;     // parallel to atts: why the column cannot be read directly (empty = fine)
 };
 
 //! bind: resolve PostgresDirectInfo for bind_data's table through the catalog transaction
-//! (takes LOCK TABLE ... IN SHARE MODE for the duration of the transaction)
+//! (takes LOCK TABLE for the duration of the transaction: SHARE without a snapshot, which keeps writers out, and
+//! ACCESS SHARE with one, where the snapshot decides what is visible and writers may go on)
 void PostgresDirectBind(ClientContext &context, PostgresTransaction &transaction, PostgresBindData &bind_data);
 //! scan start: re-take the lock in the executing transaction and refuse to run if the table was rewritten or
 //! grew since bind (a prepared statement may be executed long after it was bound)
@@ -75,9 +80,15 @@ public:
 	PostgresReadResult Read(DataChunk &result) override;
 
 private:
+	void CloseAll();
+
+private:
 	const PostgresDirectInfo &info;
 	pgh_file *file = nullptr;
 	pgh_scan *scan = nullptr;
+	pgh_snapshot snapshot = {};
+	pgh_xact *xact = nullptr; // set only if the scan uses a snapshot
+	pgh_pagelock *pagelock = nullptr;
 	pgh_err err;
 	pgh_tupdesc desc;
 	vector<pgh_datum> row;

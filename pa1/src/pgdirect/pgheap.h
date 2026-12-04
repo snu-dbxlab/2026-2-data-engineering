@@ -21,8 +21,10 @@
  *                      cursor (the "NextTuple()" of the assignment)
  *
  * Assumptions (documented in the spec, not verified up front): the table
- * was created and bulk loaded once, then VACUUM FREEZEd and CHECKPOINTed,
- * and never altered; every value is stored inline and uncompressed.  A
+ * was never ALTERed and every value is stored inline and uncompressed.
+ * Without a snapshot (PA1) the table was also bulk loaded once, VACUUM
+ * FREEZEd and CHECKPOINTed; with one (PA4, pgheap_mvcc.h) it may hold
+ * tuples of any transaction, and the snapshot decides which are returned.  A
  * violation is reported only where the reader happens to notice it (a
  * tuple with another number of attributes, a TOAST pointer, a compressed
  * value).  Otherwise the reader trusts the files: only the bounds checks

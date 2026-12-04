@@ -11,8 +11,42 @@ static void CopyName(char *dst, size_t cap, const string &s) {
 	snprintf(dst, cap, "%s", s.c_str());
 }
 
+//! With a snapshot the table may be written during the scan; the lock only keeps its file in place
+static const char *LockMode(const PostgresDirectInfo &info) {
+	return info.snapshot.empty() ? "SHARE" : "ACCESS SHARE";
+}
+
+static string SnapshotSetting(ClientContext &context) {
+	Value value;
+	if (!context.TryGetCurrentSetting("pg_snapshot", value) || value.IsNull()) {
+		return string();
+	}
+	return StringValue::Get(value);
+}
+
+//! pg_snapshot -> token of a file in pg_snapshots; empty = no snapshot
+//!   'seal'   the snapshot of the last sealed pool (PA4 phase 2), held by the transaction until it ends
+//!   other    a token: of pg_export_snapshot() (the exporting transaction must stay open),
+//!            or one returned by snudbx_snapshot_acquire() that is still held
+static string ResolveSnapshot(PostgresTransaction &transaction, const string &setting) {
+	if (setting == "seal") {
+		auto res = transaction.Query("SELECT public.snudbx_snapshot_acquire()");
+		if (res->Count() != 1 || res->IsNull(0, 0)) {
+			throw InvalidInputException("Direct read: no sealed snapshot has been published yet");
+		}
+		return res->GetString(0, 0);
+	}
+	// the token becomes part of a file name: letters, digits and '-' only
+	if (setting.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-") != string::npos) {
+		throw InvalidInputException("Direct read: invalid snapshot identifier \"%s\"", setting);
+	}
+	return setting;
+}
+
 void PostgresDirectBind(ClientContext &context, PostgresTransaction &transaction, PostgresBindData &bind_data) {
 	auto info = make_shared_ptr<PostgresDirectInfo>();
+	info->snapshot_setting = SnapshotSetting(context);
+	info->snapshot = ResolveSnapshot(transaction, info->snapshot_setting);
 	auto schema_lit = PostgresUtils::WriteLiteral(bind_data.schema_name);
 	auto table_lit = PostgresUtils::WriteLiteral(bind_data.table_name);
 	auto qualified = PostgresUtils::WriteIdentifier(bind_data.schema_name) + "." +
@@ -52,18 +86,19 @@ WHERE n.nspname = %s AND c.relname = %s)",
 		                              qualified);
 	}
 
-	// 2. hold the table for the whole transaction: no VACUUM FULL / TRUNCATE / CLUSTER (relfilenode changes) and
-	//    no writers while we read the files.  Plain SELECT only takes ACCESS SHARE.  LOCK TABLE is not allowed on
-	//    materialized views; a REFRESH during the scan would then surface as a read error, never as wrong rows.
+	// 2. hold the table for the whole transaction: no VACUUM FULL / TRUNCATE / CLUSTER (relfilenode changes) and,
+	//    without a snapshot, no writers while we read the files.  Plain SELECT only takes ACCESS SHARE.  LOCK TABLE is
+	//    not allowed on materialized views; a REFRESH during the scan would then surface as a read error, never as
+	//    wrong rows.
 	info->lockable = relkind == "r";
 	if (info->lockable) {
-		transaction.Query(StringUtil::Format("LOCK TABLE %s IN SHARE MODE", qualified));
+		transaction.Query(StringUtil::Format("LOCK TABLE %s IN %s MODE", qualified, LockMode(*info)));
 	}
 	info->qualified_name = qualified;
 	info->oid = static_cast<uint32_t>(oid);
 	info->relfilenode = static_cast<uint32_t>(rel->GetInt64(0, 3));
-	string datadir = rel->GetString(0, 5);
-	info->relpath = datadir + "/" + rel->GetString(0, 4);
+	info->datadir = rel->GetString(0, 5);
+	info->relpath = info->datadir + "/" + rel->GetString(0, 4);
 
 	// 3. physical column layout.  The table must never have been ALTERed: no dropped columns, no attmissingval
 	// (an ALTERed table fails in pgh_tuple_deform with "tuple has N attributes but catalog has M")
@@ -124,8 +159,11 @@ ORDER BY a.attnum)",
 void PostgresDirectCheckAtScan(ClientContext &context, PostgresTransaction &transaction,
                                const PostgresBindData &bind_data) {
 	auto &info = *bind_data.direct;
+	if (ResolveSnapshot(transaction, info.snapshot_setting) != info.snapshot) {
+		throw InvalidInputException("Direct read: the query was bound in another transaction with another snapshot; run the query again");
+	}
 	if (info.lockable) {
-		transaction.Query(StringUtil::Format("LOCK TABLE %s IN SHARE MODE", info.qualified_name));
+		transaction.Query(StringUtil::Format("LOCK TABLE %s IN %s MODE", info.qualified_name, LockMode(info)));
 	}
 	auto res = transaction.Query(StringUtil::Format("SELECT relfilenode FROM pg_class WHERE oid = %u", info.oid));
 	if (res->Count() != 1 || static_cast<uint32_t>(res->GetInt64(0, 0)) != info.relfilenode) {
@@ -140,8 +178,9 @@ void PostgresDirectCheckAtScan(ClientContext &context, PostgresTransaction &tran
 	}
 	auto nblocks = pgh_file_nblocks(f);
 	pgh_file_close(f);
-	if (nblocks != info.nblocks) {
-		throw InvalidInputException("Direct read: %s grew from %u to %u blocks since the query was bound; run the query again",
+	// with a snapshot the file may grow: whatever is in the new blocks is newer than the snapshot
+	if (info.snapshot.empty() ? nblocks != info.nblocks : nblocks < info.nblocks) {
+		throw InvalidInputException("Direct read: %s changed from %u to %u blocks since the query was bound; run the query again",
 		                            info.qualified_name, info.nblocks, nblocks);
 	}
 }

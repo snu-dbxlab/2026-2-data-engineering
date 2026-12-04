@@ -51,6 +51,16 @@ pgo_read_u16(const uint8_t *page, int off)
     return v;
 }
 
+/* reads the uint32 field at byte offset off (page, tuple, ...) */
+static inline uint32_t
+pgo_read_u32(const uint8_t *p, int off)
+{
+    uint32_t    v;
+
+    memcpy(&v, p + off, sizeof(v));
+    return v;
+}
+
 /* ---------------------------------------------------------------------
  * line pointer (src/include/storage/itemid.h): one uint32, little-endian
  * ---------------------------------------------------------------------
@@ -81,6 +91,8 @@ pgo_read_u16(const uint8_t *page, int off)
  *       23  t_bits[]              null bitmap, only if HEAP_HASNULL is set
  *  t_hoff   attribute data
  */
+#define PGO_TUPHDR_XMIN         0
+#define PGO_TUPHDR_XMAX         4
 #define PGO_TUPHDR_INFOMASK2    18
 #define PGO_TUPHDR_INFOMASK     20
 #define PGO_TUPHDR_HOFF         22
@@ -90,10 +102,81 @@ pgo_read_u16(const uint8_t *page, int off)
 #define PGO_HEAP_NATTS_MASK     0x07FF  /* t_infomask2: number of attributes */
 #define PGO_HEAP_HASNULL        0x0001  /* t_infomask: has a null bitmap */
 
+/*
+ * t_infomask: who inserted and deleted the tuple, and what is known about
+ * them.  The XMIN/XMAX COMMITTED and INVALID bits are hint bits: they
+ * repeat what the commit log says and may not be set yet.
+ */
+#define PGO_HEAP_XMAX_KEYSHR_LOCK   0x0010  /* xmax is a key-shared locker */
+#define PGO_HEAP_XMAX_EXCL_LOCK     0x0040  /* xmax is an exclusive locker */
+#define PGO_HEAP_XMAX_LOCK_ONLY     0x0080  /* xmax, if valid, only locked */
+#define PGO_HEAP_XMIN_COMMITTED     0x0100  /* t_xmin committed */
+#define PGO_HEAP_XMIN_INVALID       0x0200  /* t_xmin invalid or aborted */
+/* both bits at once: the tuple is frozen, i.e. visible to every snapshot */
+#define PGO_HEAP_XMIN_FROZEN        (PGO_HEAP_XMIN_COMMITTED | PGO_HEAP_XMIN_INVALID)
+#define PGO_HEAP_XMAX_COMMITTED     0x0400  /* t_xmax committed */
+#define PGO_HEAP_XMAX_INVALID       0x0800  /* t_xmax invalid or aborted */
+#define PGO_HEAP_XMAX_IS_MULTI      0x1000  /* t_xmax is a MultiXactId */
+#define PGO_HEAP_MOVED_OFF          0x4000  /* pre-9.0 VACUUM FULL */
+#define PGO_HEAP_MOVED_IN           0x8000  /* pre-9.0 VACUUM FULL */
+
+/* HEAP_XMAX_IS_LOCKED_ONLY: xmax locked the row and did not delete it */
+#define PGO_HEAP_XMAX_IS_LOCKED_ONLY(infomask) \
+    (((infomask) & PGO_HEAP_XMAX_LOCK_ONLY) || \
+     (((infomask) & (PGO_HEAP_XMAX_IS_MULTI | PGO_HEAP_XMAX_EXCL_LOCK | \
+                     PGO_HEAP_XMAX_KEYSHR_LOCK)) == PGO_HEAP_XMAX_EXCL_LOCK))
+
 /* null bitmap: one bit per attribute, bit set means the value is present */
 #define PGO_BITMAPLEN(natts)    (((natts) + 7) / 8)
 #define PGO_ATT_ISNULL(i, nullbits) \
     (!((nullbits)[(i) >> 3] & (1 << ((i) & 7))))
+
+/* ---------------------------------------------------------------------
+ * transaction ids (src/include/access/transam.h)
+ * ---------------------------------------------------------------------
+ *
+ * A transaction id (xid) is a uint32.  The first three are reserved and
+ * never belong to a transaction; the counter wraps around, so two normal
+ * xids are compared modulo 2^32.
+ */
+#define PGO_INVALID_XID         0       /* no transaction */
+#define PGO_BOOTSTRAP_XID       1       /* initdb; always committed */
+#define PGO_FROZEN_XID          2       /* always committed */
+#define PGO_FIRST_NORMAL_XID    3
+
+/* TransactionIdPrecedes (transam.c): is a older than b? */
+static inline int
+pgo_xid_precedes(uint32_t a, uint32_t b)
+{
+    if (a < PGO_FIRST_NORMAL_XID || b < PGO_FIRST_NORMAL_XID)
+        return a < b;
+    return (int32_t) (a - b) < 0;
+}
+
+/* ---------------------------------------------------------------------
+ * commit log (src/include/access/slru.h, clog.h,
+ * src/backend/access/transam/clog.c)
+ * ---------------------------------------------------------------------
+ *
+ * <PGDATA>/pg_xact is an array indexed by xid, cut into pages of 8192
+ * bytes without a page header.  A segment file holds
+ * PGO_SLRU_PAGES_PER_SEGMENT pages and is named after its number, four
+ * upper-case hex digits: 0000, 0001, ...
+ *
+ * Each xid has 2 bits, four xids to a byte, the lowest xid in the lowest
+ * bits: one of PGO_XACT_STATUS_*.
+ */
+#define PGO_SLRU_PAGES_PER_SEGMENT      32
+
+#define PGO_CLOG_BITS_PER_XACT          2
+#define PGO_CLOG_XACTS_PER_BYTE         4
+#define PGO_CLOG_XACTS_PER_PAGE         32768   /* 8192 * 4 */
+#define PGO_CLOG_XACT_BITMASK           0x03
+
+#define PGO_XACT_STATUS_IN_PROGRESS     0x00
+#define PGO_XACT_STATUS_COMMITTED       0x01
+#define PGO_XACT_STATUS_ABORTED         0x02
+#define PGO_XACT_STATUS_SUB_COMMITTED   0x03    /* a subtransaction */
 
 /* ---------------------------------------------------------------------
  * attribute alignment (src/include/access/tupmacs.h)

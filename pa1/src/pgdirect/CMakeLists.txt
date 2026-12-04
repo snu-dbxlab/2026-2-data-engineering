@@ -4,7 +4,8 @@
 #   postgres_ext_pgdirect     C++17: the DuckDB side (direct_*.cpp), sees duckdb.hpp + pgheap.h.
 # The only shared header is pgheap.h (<stdint.h> types only).
 add_library(postgres_ext_pgdirect_c OBJECT
-  pgheap_reader.c pgheap_support.c pgheap_err.c pgheap_varlena.c pgheap_numeric.c)
+  pgheap_reader.c pgheap_support.c pgheap_err.c pgheap_varlena.c pgheap_numeric.c
+  pgheap_mvcc.c pgheap_mvcc_support.c)
 set_target_properties(postgres_ext_pgdirect_c PROPERTIES
   C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 target_include_directories(postgres_ext_pgdirect_c PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

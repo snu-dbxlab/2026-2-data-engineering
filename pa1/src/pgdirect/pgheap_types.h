@@ -1,8 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * pgheap_types.h
- *    The two handle structures, shared by pgheap_reader.c (the functions
- *    of the assignment) and pgheap_support.c (the provided ones).
+ *    The two handle structures, shared by pgheap_reader.c, pgheap_mvcc.c (the
+ *    functions of the assignments) and pgheap_support.c (the provided ones).
  *
  * Internal to the reader: nothing outside src/pgdirect includes it.
  *
@@ -12,6 +12,7 @@
 #define PGHEAP_TYPES_H
 
 #include "pgheap.h"
+#include "pgheap_mvcc.h"
 
 /*
  * PGH_MAXSEG caps how many segments we open (PGH_MAXSEG * 1 GB per
@@ -48,6 +49,11 @@ struct pgh_scan
     int         page_loaded;    /* 1 while *page holds block blk */
     uint16_t    next_item;      /* next line pointer to look at (1-based) */
     uint16_t    nitems;         /* line pointers on the loaded page */
+
+    const pgh_snapshot *snap;   /* return only tuples visible to this
+                                 * snapshot; NULL = return every tuple */
+    pgh_xact   *xact;           /* commit log; set whenever snap is */
+    pgh_pagelock *pagelock;     /* NULL = read blocks without locking */
 };
 
 #endif                          /* PGHEAP_TYPES_H */
